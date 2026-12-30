@@ -75,11 +75,21 @@ workflows:
                   t = re.sub(r'minSdkVersion\s+21', 'minSdkVersion 23', t)
                   bg.write_text(t)
           PY
-      - name: Install Flutter packages & generate app icon
+      - name: Generate Android app icon PNGs
+        script: |
+          cd mobile
+          SRC="assets/app_icon.jpg"
+          for entry in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+            DIR="android/app/src/main/res/${entry%%:*}"
+            SIZE="${entry##*:}"
+            mkdir -p "$DIR"
+            sips -s format png -z "$SIZE" "$SIZE" "$SRC" --out "$DIR/ic_launcher.png"
+            sips -s format png -z "$SIZE" "$SIZE" "$SRC" --out "$DIR/ic_launcher_round.png"
+          done
+      - name: Install Flutter packages
         script: |
           cd mobile
           flutter pub get
-          dart run flutter_launcher_icons
       - name: Analyze Dart code
         script: |
           cd mobile
@@ -132,11 +142,35 @@ workflows:
               with p.open("wb") as f:
                   plistlib.dump(data, f)
           PY
-      - name: Install Flutter packages & generate app icon
+      - name: Generate iOS app icon PNGs
+        script: |
+          cd mobile
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          icon_dir = pathlib.Path("ios/Runner/Assets.xcassets/AppIcon.appiconset")
+          contents = icon_dir / "Contents.json"
+          src = pathlib.Path("assets/app_icon.jpg")
+          if contents.exists() and src.exists():
+              data = json.loads(contents.read_text())
+              for img in data.get("images", []):
+                  filename = img.get("filename")
+                  size_str = img.get("size", "")
+                  scale_str = img.get("scale", "1x")
+                  if not filename or "x" not in size_str:
+                      continue
+                  w = float(size_str.split("x")[0])
+                  scale = float(scale_str.replace("x", ""))
+                  px = int(round(w * scale))
+                  out = icon_dir / filename
+                  subprocess.run(
+                      ["sips", "-s", "format", "png", "-z", str(px), str(px), str(src), "--out", str(out)],
+                      check=True,
+                  )
+          PY
+      - name: Install Flutter packages
         script: |
           cd mobile
           flutter pub get
-          dart run flutter_launcher_icons
       - name: Build unsigned iOS app (add Apple signing in Codemagic UI to install on iPhone)
         script: |
           cd mobile
