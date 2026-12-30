@@ -1,0 +1,145 @@
+workflows:
+  android-apk:
+    name: Note pad Native Android (APK)
+    max_build_duration: 45
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      java: 17
+    cache:
+      cache_paths:
+        - ~/.pub-cache
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Initialize Android runner files if missing
+        script: |
+          cd mobile
+          if [ ! -f "android/gradlew" ]; then
+            cp pubspec.yaml /tmp/pubspec.yaml.bak
+            cp -r lib /tmp/lib.bak
+            cp -r assets /tmp/assets.bak
+            flutter create --org com.personal.notes --project-name notes_app --platforms=android .
+            cp /tmp/pubspec.yaml.bak pubspec.yaml
+            rm -rf lib assets
+            cp -r /tmp/lib.bak lib
+            cp -r /tmp/assets.bak assets
+            rm -rf /tmp/pubspec.yaml.bak /tmp/lib.bak /tmp/assets.bak
+          fi
+      - name: Configure Android permissions, app name, and biometric activity
+        script: |
+          cd mobile
+          python3 - <<'PY'
+          import pathlib, re
+
+          # 1. AndroidManifest.xml: label = Note pad + biometric permissions
+          manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              txt = manifest.read_text()
+              txt = re.sub(r'android:label="[^"]*"', 'android:label="Note pad"', txt, count=1)
+              perms = [
+                  '<uses-permission android:name="android.permission.USE_BIOMETRIC"/>',
+                  '<uses-permission android:name="android.permission.USE_FINGERPRINT"/>',
+              ]
+              for p in perms:
+                  if p not in txt:
+                      txt = txt.replace('<application', f'    {p}\n    <application', 1)
+              manifest.write_text(txt)
+
+          # 2. MainActivity.kt: extend FlutterFragmentActivity for local_auth
+          for kt in pathlib.Path("android/app/src/main/kotlin").rglob("MainActivity.kt"):
+              content = kt.read_text()
+              if "FlutterFragmentActivity" not in content:
+                  content = content.replace(
+                      "io.flutter.embedding.android.FlutterActivity",
+                      "io.flutter.embedding.android.FlutterFragmentActivity"
+                  ).replace(
+                      ": FlutterActivity()",
+                      ": FlutterFragmentActivity()"
+                  )
+                  kt.write_text(content)
+
+          # 3. build.gradle(.kts): ensure minSdk >= 23
+          for bg in [
+              pathlib.Path("android/app/build.gradle"),
+              pathlib.Path("android/app/build.gradle.kts"),
+          ]:
+              if bg.exists():
+                  t = bg.read_text()
+                  t = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 23', t)
+                  t = re.sub(r'minSdkVersion\s+flutter\.minSdkVersion', 'minSdkVersion 23', t)
+                  t = re.sub(r'minSdkVersion\s+21', 'minSdkVersion 23', t)
+                  bg.write_text(t)
+          PY
+      - name: Install Flutter packages & generate app icon
+        script: |
+          cd mobile
+          flutter pub get
+          dart run flutter_launcher_icons
+      - name: Analyze Dart code
+        script: |
+          cd mobile
+          flutter analyze --no-fatal-infos
+      - name: Build Android APK
+        script: |
+          cd mobile
+          flutter build apk --release
+    artifacts:
+      - mobile/build/app/outputs/flutter-apk/*.apk
+
+  ios-unsigned:
+    name: Note pad Native iOS (Simulator / Unsigned Check)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Initialize iOS runner files if missing
+        script: |
+          cd mobile
+          if [ ! -d "ios/Runner.xcodeproj" ]; then
+            cp pubspec.yaml /tmp/pubspec.yaml.bak
+            cp -r lib /tmp/lib.bak
+            cp -r assets /tmp/assets.bak
+            flutter create --org com.personal.notes --project-name notes_app --platforms=ios .
+            cp /tmp/pubspec.yaml.bak pubspec.yaml
+            rm -rf lib assets
+            cp -r /tmp/lib.bak lib
+            cp -r /tmp/assets.bak assets
+            rm -rf /tmp/pubspec.yaml.bak /tmp/lib.bak /tmp/assets.bak
+          fi
+      - name: Configure iOS Info.plist permissions and display name
+        script: |
+          cd mobile
+          python3 - <<'PY'
+          import plistlib, pathlib
+          p = pathlib.Path("ios/Runner/Info.plist")
+          if p.exists():
+              with p.open("rb") as f:
+                  data = plistlib.load(f)
+              data["CFBundleDisplayName"] = "Note pad"
+              data["CFBundleName"] = "Note pad"
+              data["NSFaceIDUsageDescription"] = "Verify your identity before unlocking saved items."
+              data["NSPhotoLibraryUsageDescription"] = "Select pictures and videos to store privately on this device."
+              data["NSCameraUsageDescription"] = "Capture pictures and videos to store privately on this device."
+              data["NSMicrophoneUsageDescription"] = "Record audio with videos stored privately on this device."
+              with p.open("wb") as f:
+                  plistlib.dump(data, f)
+          PY
+      - name: Install Flutter packages & generate app icon
+        script: |
+          cd mobile
+          flutter pub get
+          dart run flutter_launcher_icons
+      - name: Build unsigned iOS app (add Apple signing in Codemagic UI to install on iPhone)
+        script: |
+          cd mobile
+          flutter build ios --release --no-codesign
+    artifacts:
+      - mobile/build/ios/iphoneos/*.app
