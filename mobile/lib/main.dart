@@ -37,6 +37,7 @@ class _NotesAppState extends State<NotesApp> with WidgetsBindingObserver {
   VaultSettings? _vaultSettings;
   List<VaultItem> _vaultItems = [];
   bool _showFirstTimeHint = false;
+  bool _suspendAutoLock = false;
 
   @override
   void initState() {
@@ -53,6 +54,7 @@ class _NotesAppState extends State<NotesApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_suspendAutoLock) return;
     if (_view == _AppView.vault &&
         (_vaultSettings?.lockOnBackground ?? true) &&
         (state == AppLifecycleState.paused ||
@@ -252,6 +254,9 @@ class _NotesAppState extends State<NotesApp> with WidgetsBindingObserver {
             settings: s,
             initialItems: _vaultItems,
             showFirstTimeHint: _showFirstTimeHint,
+            onSuspendAutoLock: (suspend) {
+              _suspendAutoLock = suspend;
+            },
             onClose: _closeVault,
             onSettingsUpdated: (nextSettings, nextBlob) => setState(() {
               _vaultSettings = nextSettings;

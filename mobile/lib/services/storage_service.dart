@@ -180,36 +180,128 @@ class StorageService {
     );
   }
 
+  static const List<int> _chunkMagic = [0x4E, 0x54, 0x56, 0x32]; // "NTV2"
+  static const int _chunkPlainSize = 1024 * 1024; // 1 MB per encrypted chunk
+
+  bool _hasChunkMagic(List<int> header) {
+    if (header.length < 4) return false;
+    return header[0] == _chunkMagic[0] &&
+        header[1] == _chunkMagic[1] &&
+        header[2] == _chunkMagic[2] &&
+        header[3] == _chunkMagic[3];
+  }
+
+  List<int> _u32be(int value) => [
+        (value >> 24) & 0xFF,
+        (value >> 16) & 0xFF,
+        (value >> 8) & 0xFF,
+        value & 0xFF,
+      ];
+
+  int _readU32be(List<int> bytes, int offset) =>
+      ((bytes[offset] & 0xFF) << 24) |
+      ((bytes[offset + 1] & 0xFF) << 16) |
+      ((bytes[offset + 2] & 0xFF) << 8) |
+      (bytes[offset + 3] & 0xFF);
+
   Future<void> writeEncryptedMediaFile(
     SecretKey key,
     String id,
-    File sourceFile,
-  ) async {
-    final rawBytes = await sourceFile.readAsBytes();
-    final encrypted = await _crypto.encryptBytes(key, rawBytes);
+    File sourceFile, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final totalBytes = await sourceFile.length();
     final dest = await _blobFileFor(id);
-    await dest.writeAsBytes(encrypted, flush: true);
+    final sink = dest.openWrite();
+    final raf = await sourceFile.open(mode: FileMode.read);
+    try {
+      sink.add(_chunkMagic);
+      var processed = 0;
+      while (true) {
+        final chunk = await raf.read(_chunkPlainSize);
+        if (chunk.isEmpty) break;
+        final enc = await _crypto.encryptBytes(key, chunk);
+        sink.add(_u32be(enc.length));
+        sink.add(enc);
+        processed += chunk.length;
+        if (onProgress != null && totalBytes > 0) {
+          onProgress((processed / totalBytes).clamp(0.0, 1.0));
+        }
+      }
+      await sink.flush();
+    } finally {
+      await raf.close();
+      await sink.close();
+    }
   }
 
   Future<File> decryptMediaToTempFile(
     SecretKey key,
-    VaultItem item,
-  ) async {
+    VaultItem item, {
+    void Function(double progress)? onProgress,
+  }) async {
     final src = await _blobFileFor(item.id);
-    final encrypted = await src.readAsBytes();
-    final clear = await _crypto.decryptBytes(key, encrypted);
+    if (!await src.exists()) {
+      throw Exception('Encrypted file is missing from device storage.');
+    }
+    final totalBytes = await src.length();
     final tmpDir = await _tempPreviewDir();
     final safeExt = _extensionFromName(item.title, item.type);
     final out = File('${tmpDir.path}/${item.id}$safeExt');
-    await out.writeAsBytes(clear, flush: true);
-    return out;
+
+    final raf = await src.open(mode: FileMode.read);
+    final sink = out.openWrite();
+    try {
+      final header = await raf.read(4);
+      if (_hasChunkMagic(header)) {
+        var processed = 4;
+        while (true) {
+          final lenBytes = await raf.read(4);
+          if (lenBytes.isEmpty) break;
+          if (lenBytes.length < 4) {
+            throw Exception('Corrupted encrypted video chunk header.');
+          }
+          final chunkLen = _readU32be(lenBytes, 0);
+          final encChunk = await raf.read(chunkLen);
+          if (encChunk.length < chunkLen) {
+            throw Exception('Encrypted video file was truncated.');
+          }
+          final clear = await _crypto.decryptBytes(key, encChunk);
+          sink.add(clear);
+          processed += 4 + chunkLen;
+          if (onProgress != null && totalBytes > 0) {
+            onProgress((processed / totalBytes).clamp(0.0, 1.0));
+          }
+        }
+      } else {
+        // Legacy single-blob format compatibility
+        await raf.setPosition(0);
+        final encrypted = await src.readAsBytes();
+        final clear = await _crypto.decryptBytes(key, encrypted);
+        sink.add(clear);
+        if (onProgress != null) onProgress(1.0);
+      }
+      await sink.flush();
+      return out;
+    } catch (e) {
+      await sink.close();
+      if (await out.exists()) {
+        await out.delete();
+      }
+      rethrow;
+    } finally {
+      await raf.close();
+      try {
+        await sink.close();
+      } catch (_) {}
+    }
   }
 
   String _extensionFromName(String name, VaultItemType type) {
     final dot = name.lastIndexOf('.');
     if (dot != -1 && dot < name.length - 1) {
       final ext = name.substring(dot).replaceAll(RegExp(r'[^a-zA-Z0-9.]'), '');
-      if (ext.length <= 6) return ext;
+      if (ext.length <= 6) return ext.toLowerCase();
     }
     return type == VaultItemType.video ? '.mp4' : '.jpg';
   }
@@ -233,10 +325,14 @@ class StorageService {
           item.type == VaultItemType.video) {
         final blobFile = await _blobFileFor(item.id);
         if (await blobFile.exists()) {
-          final encOld = await blobFile.readAsBytes();
-          final clear = await _crypto.decryptBytes(oldKey, encOld);
-          final encNew = await _crypto.encryptBytes(newKey, clear);
-          await blobFile.writeAsBytes(encNew, flush: true);
+          final tempDec = await decryptMediaToTempFile(oldKey, item);
+          try {
+            await writeEncryptedMediaFile(newKey, item.id, tempDec);
+          } finally {
+            if (await tempDec.exists()) {
+              await tempDec.delete();
+            }
+          }
         }
       }
       nextEntries.add(await _crypto.encryptItemMeta(newKey, item));

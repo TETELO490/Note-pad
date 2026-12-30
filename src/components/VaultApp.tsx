@@ -140,6 +140,20 @@ export function VaultApp({
   const [dragActive, setDragActive] = useState(false);
   const pictureInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
+  const suspendLockRef = useRef(false);
+
+  const openFilePicker = (input: HTMLInputElement | null) => {
+    if (!input) return;
+    suspendLockRef.current = true;
+    const clearSuspend = () => {
+      window.setTimeout(() => {
+        suspendLockRef.current = false;
+      }, 600);
+      window.removeEventListener('focus', clearSuspend);
+    };
+    window.addEventListener('focus', clearSuspend);
+    input.click();
+  };
 
   // Auto-lock activity timer
   const lastActivityRef = useRef(Date.now());
@@ -166,11 +180,11 @@ export function VaultApp({
     return () => window.clearInterval(interval);
   }, [settings.autoLockMinutes, onLock]);
 
-  // Lock immediately on tab hidden / app switched
+  // Lock immediately on tab hidden / app switched (unless file picker is open)
   useEffect(() => {
     if (!settings.lockOnHidden) return;
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') {
+      if (document.visibilityState === 'hidden' && !suspendLockRef.current) {
         onLock();
       }
     };
@@ -460,7 +474,7 @@ export function VaultApp({
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => pictureInputRef.current?.click()}
+                onClick={() => openFilePicker(pictureInputRef.current)}
                 disabled={uploading}
                 className="h-10 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-500 disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
@@ -469,7 +483,7 @@ export function VaultApp({
               </button>
               <button
                 type="button"
-                onClick={() => videoInputRef.current?.click()}
+                onClick={() => openFilePicker(videoInputRef.current)}
                 disabled={uploading}
                 className="h-10 rounded-lg bg-[#1D2432] border border-blue-500/40 text-blue-200 text-xs font-medium hover:bg-[#242D3E] disabled:opacity-50 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
@@ -737,7 +751,7 @@ export function VaultApp({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
                       <button
                         type="button"
-                        onClick={() => pictureInputRef.current?.click()}
+                        onClick={() => openFilePicker(pictureInputRef.current)}
                         disabled={uploading}
                         className="group rounded-2xl border border-dashed border-[#333B4D] bg-[#161920] hover:border-blue-500/70 hover:bg-[#1A202B] transition-colors p-8 text-center flex flex-col items-center justify-center min-h-[200px]"
                       >
@@ -754,7 +768,7 @@ export function VaultApp({
 
                       <button
                         type="button"
-                        onClick={() => videoInputRef.current?.click()}
+                        onClick={() => openFilePicker(videoInputRef.current)}
                         disabled={uploading}
                         className="group rounded-2xl border border-dashed border-[#333B4D] bg-[#161920] hover:border-blue-500/70 hover:bg-[#1A202B] transition-colors p-8 text-center flex flex-col items-center justify-center min-h-[200px]"
                       >

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
@@ -25,6 +26,7 @@ class VaultScreen extends StatefulWidget {
   final VaultSettings settings;
   final List<VaultItem> initialItems;
   final bool showFirstTimeHint;
+  final ValueChanged<bool> onSuspendAutoLock;
   final VoidCallback onClose;
   final void Function(VaultSettings nextSettings, VaultPreferencesBlob nextBlob)
       onSettingsUpdated;
@@ -45,6 +47,7 @@ class VaultScreen extends StatefulWidget {
     required this.settings,
     required this.initialItems,
     required this.showFirstTimeHint,
+    required this.onSuspendAutoLock,
     required this.onClose,
     required this.onSettingsUpdated,
     required this.onPinChanged,
@@ -63,6 +66,7 @@ class _VaultScreenState extends State<VaultScreen> {
   _VaultTab _tab = _VaultTab.all;
   bool _hintDismissed = false;
   bool _uploading = false;
+  double? _uploadProgress;
   String? _statusError;
   Timer? _idleTimer;
   DateTime _lastInteraction = DateTime.now();
@@ -125,9 +129,12 @@ class _VaultScreenState extends State<VaultScreen> {
     setState(() {
       _statusError = null;
       _uploading = true;
+      _uploadProgress = null;
     });
+    widget.onSuspendAutoLock(true);
     try {
       final picked = await _picker.pickMultiImage();
+      widget.onSuspendAutoLock(false);
       if (picked.isEmpty) {
         if (mounted) setState(() => _uploading = false);
         return;
@@ -137,7 +144,14 @@ class _VaultScreenState extends State<VaultScreen> {
         final file = File(xfile.path);
         final size = await file.length();
         final id = 'pic-${_uuid.v4()}';
-        await widget.storage.writeEncryptedMediaFile(widget.vaultKey, id, file);
+        await widget.storage.writeEncryptedMediaFile(
+          widget.vaultKey,
+          id,
+          file,
+          onProgress: (p) {
+            if (mounted) setState(() => _uploadProgress = p);
+          },
+        );
         final now = DateTime.now().millisecondsSinceEpoch;
         added.add(
           VaultItem(
@@ -158,14 +172,18 @@ class _VaultScreenState extends State<VaultScreen> {
           ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
         _tab = _VaultTab.pictures;
         _uploading = false;
+        _uploadProgress = null;
       });
       await _saveIndex();
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
       setState(() {
         _uploading = false;
-        _statusError = 'Could not encrypt one or more pictures.';
+        _uploadProgress = null;
+        _statusError = 'Could not encrypt picture: $e';
       });
+    } finally {
+      widget.onSuspendAutoLock(false);
     }
   }
 
@@ -174,9 +192,12 @@ class _VaultScreenState extends State<VaultScreen> {
     setState(() {
       _statusError = null;
       _uploading = true;
+      _uploadProgress = null;
     });
+    widget.onSuspendAutoLock(true);
     try {
       final picked = await _picker.pickVideo(source: ImageSource.gallery);
+      widget.onSuspendAutoLock(false);
       if (picked == null) {
         if (mounted) setState(() => _uploading = false);
         return;
@@ -184,7 +205,14 @@ class _VaultScreenState extends State<VaultScreen> {
       final file = File(picked.path);
       final size = await file.length();
       final id = 'vid-${_uuid.v4()}';
-      await widget.storage.writeEncryptedMediaFile(widget.vaultKey, id, file);
+      await widget.storage.writeEncryptedMediaFile(
+        widget.vaultKey,
+        id,
+        file,
+        onProgress: (p) {
+          if (mounted) setState(() => _uploadProgress = p);
+        },
+      );
       final now = DateTime.now().millisecondsSinceEpoch;
       final item = VaultItem(
         id: id,
@@ -202,14 +230,18 @@ class _VaultScreenState extends State<VaultScreen> {
           ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
         _tab = _VaultTab.videos;
         _uploading = false;
+        _uploadProgress = null;
       });
       await _saveIndex();
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
       setState(() {
         _uploading = false;
-        _statusError = 'Could not encrypt selected video.';
+        _uploadProgress = null;
+        _statusError = 'Could not encrypt video: $e';
       });
+    } finally {
+      widget.onSuspendAutoLock(false);
     }
   }
 
@@ -262,25 +294,122 @@ class _VaultScreenState extends State<VaultScreen> {
 
   Future<void> _openMediaViewer(VaultItem item) async {
     _bumpActivity();
-    final tempFile =
-        await widget.storage.decryptMediaToTempFile(widget.vaultKey, item);
-    if (!mounted) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (routeCtx) => _MediaViewerScreen(
-          item: item,
-          file: tempFile,
-          onExport: () async {
-            await Share.shareXFiles([XFile(tempFile.path)], text: item.title);
-          },
-          onDelete: () async {
-            await _deleteItem(item);
-            if (!routeCtx.mounted) return;
-            Navigator.of(routeCtx).pop();
-          },
+    setState(() => _statusError = null);
+
+    final progressNotifier = ValueNotifier<double>(0.0);
+    var dialogOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          backgroundColor: const Color(0xFF161920),
+          content: ValueListenableBuilder<double>(
+            valueListenable: progressNotifier,
+            builder: (_, value, __) {
+              final pct = (value * 100).round();
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    item.type == VaultItemType.video
+                        ? 'Opening video…'
+                        : 'Opening picture…',
+                    style: const TextStyle(
+                      color: Color(0xFFF1F5F9),
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  LinearProgressIndicator(
+                    value: value > 0 ? value : null,
+                    color: const Color(0xFF3B82F6),
+                    backgroundColor: const Color(0xFF262B36),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    value > 0
+                        ? '$pct% · ${formatBytes(item.sizeBytes)}'
+                        : formatBytes(item.sizeBytes),
+                    style: const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 12,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
-    );
+    ).whenComplete(() => dialogOpen = false);
+
+    File? tempFile;
+    try {
+      tempFile = await widget.storage.decryptMediaToTempFile(
+        widget.vaultKey,
+        item,
+        onProgress: (p) {
+          progressNotifier.value = p;
+        },
+      );
+    } catch (e) {
+      if (mounted && dialogOpen) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      if (mounted) {
+        setState(() {
+          _statusError =
+              'Could not decrypt ${item.title}. It may have been saved with a different PIN or interrupted.';
+        });
+      }
+      progressNotifier.dispose();
+      return;
+    }
+
+    if (mounted && dialogOpen) {
+      Navigator.of(context, rootNavigator: true).pop();
+    }
+    progressNotifier.dispose();
+    if (!mounted) return;
+
+    final fileToOpen = tempFile;
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (routeCtx) => _MediaViewerScreen(
+            item: item,
+            file: fileToOpen,
+            onExport: () async {
+              widget.onSuspendAutoLock(true);
+              try {
+                await Share.shareXFiles(
+                  [XFile(fileToOpen.path)],
+                  text: item.title,
+                );
+              } finally {
+                widget.onSuspendAutoLock(false);
+              }
+            },
+            onDelete: () async {
+              await _deleteItem(item);
+              if (!routeCtx.mounted) return;
+              Navigator.of(routeCtx).pop();
+            },
+          ),
+        ),
+      );
+    } finally {
+      if (await fileToOpen.exists()) {
+        try {
+          await fileToOpen.delete();
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> _deleteItem(VaultItem item) async {
@@ -440,9 +569,10 @@ class _VaultScreenState extends State<VaultScreen> {
                     ),
                     if (_uploading) ...[
                       const SizedBox(height: 8),
-                      const LinearProgressIndicator(
-                        color: Color(0xFF3B82F6),
-                        backgroundColor: Color(0xFF1F2937),
+                      LinearProgressIndicator(
+                        value: _uploadProgress,
+                        color: const Color(0xFF3B82F6),
+                        backgroundColor: const Color(0xFF1F2937),
                       ),
                     ],
                   ],
@@ -878,96 +1008,515 @@ class _MediaViewerScreen extends StatefulWidget {
 class _MediaViewerScreenState extends State<_MediaViewerScreen> {
   VideoPlayerController? _videoCtrl;
   bool _confirmDelete = false;
+  bool _showControls = true;
+  bool _isDragging = false;
+  bool _isMuted = false;
+  bool _isLandscape = false;
+  double _dragValueMs = 0;
+  String? _loadError;
+  String? _seekBadge;
+  Timer? _hideTimer;
+  Timer? _badgeTimer;
 
   @override
   void initState() {
     super.initState();
     if (widget.item.type == VaultItemType.video) {
-      _videoCtrl = VideoPlayerController.file(widget.file)
-        ..initialize().then((_) {
-          if (!mounted) return;
-          setState(() {});
-          _videoCtrl?.play();
-        });
+      _initVideo();
     }
+  }
+
+  Future<void> _initVideo() async {
+    final ctrl = VideoPlayerController.file(widget.file);
+    _videoCtrl = ctrl;
+    try {
+      await ctrl.initialize();
+      ctrl.addListener(_onVideoTick);
+      if (!mounted) return;
+      setState(() {});
+      await ctrl.play();
+      _scheduleHideControls();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadError =
+            'Could not play this video format inside the app ($e). Tap Open / Share to watch it in your phone player.';
+      });
+    }
+  }
+
+  void _onVideoTick() {
+    if (!mounted) return;
+    final vc = _videoCtrl;
+    if (vc == null) return;
+    if (vc.value.hasError && _loadError == null) {
+      setState(() {
+        _loadError =
+            vc.value.errorDescription ??
+            'Playback error. Tap Open / Share to watch this video in your phone player.';
+      });
+      return;
+    }
+    if (!vc.value.isPlaying && !_isDragging && !_showControls) {
+      setState(() => _showControls = true);
+      return;
+    }
+    if (!_isDragging) {
+      setState(() {});
+    }
+  }
+
+  void _scheduleHideControls() {
+    _hideTimer?.cancel();
+    final vc = _videoCtrl;
+    if (vc == null || !vc.value.isPlaying) return;
+    _hideTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted || _isDragging) return;
+      final current = _videoCtrl;
+      if (current != null && current.value.isPlaying) {
+        setState(() => _showControls = false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _showControls = !_showControls);
+    if (_showControls) {
+      _scheduleHideControls();
+    } else {
+      _hideTimer?.cancel();
+    }
+  }
+
+  Future<void> _togglePlayPause() async {
+    final vc = _videoCtrl;
+    if (vc == null || !vc.value.isInitialized) return;
+    if (vc.value.isPlaying) {
+      await vc.pause();
+      _hideTimer?.cancel();
+      if (mounted) setState(() => _showControls = true);
+    } else {
+      if (vc.value.duration > Duration.zero &&
+          vc.value.position >= vc.value.duration - const Duration(milliseconds: 250)) {
+        await vc.seekTo(Duration.zero);
+      }
+      await vc.play();
+      if (mounted) setState(() => _showControls = true);
+      _scheduleHideControls();
+    }
+  }
+
+  Future<void> _seekBy(Duration delta) async {
+    final vc = _videoCtrl;
+    if (vc == null || !vc.value.isInitialized) return;
+    final duration = vc.value.duration;
+    var target = vc.value.position + delta;
+    if (target < Duration.zero) target = Duration.zero;
+    if (target > duration) target = duration;
+    await vc.seekTo(target);
+    _badgeTimer?.cancel();
+    if (mounted) {
+      setState(() {
+        _seekBadge = delta.isNegative ? '−10s' : '+10s';
+        _showControls = true;
+      });
+    }
+    _badgeTimer = Timer(const Duration(milliseconds: 650), () {
+      if (mounted) setState(() => _seekBadge = null);
+    });
+    _scheduleHideControls();
+  }
+
+  Future<void> _toggleMute() async {
+    final vc = _videoCtrl;
+    if (vc == null) return;
+    final next = !_isMuted;
+    await vc.setVolume(next ? 0.0 : 1.0);
+    if (mounted) setState(() => _isMuted = next);
+    _scheduleHideControls();
+  }
+
+  Future<void> _toggleOrientation() async {
+    final next = !_isLandscape;
+    setState(() => _isLandscape = next);
+    if (next) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    _scheduleHideControls();
+  }
+
+  String _formatDuration(Duration d) {
+    final totalSeconds = d.inSeconds;
+    final hours = totalSeconds ~/ 3600;
+    final minutes = (totalSeconds % 3600) ~/ 60;
+    final seconds = totalSeconds % 60;
+    final mm = minutes.toString().padLeft(hours > 0 ? 2 : 1, '0');
+    final ss = seconds.toString().padLeft(2, '0');
+    if (hours > 0) return '$hours:$mm:$ss';
+    return '$mm:$ss';
   }
 
   @override
   void dispose() {
+    _hideTimer?.cancel();
+    _badgeTimer?.cancel();
+    _videoCtrl?.removeListener(_onVideoTick);
     _videoCtrl?.dispose();
+    if (_isLandscape) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final vc = _videoCtrl;
+    final isVideo = widget.item.type == VaultItemType.video;
 
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        iconTheme: const IconThemeData(color: Colors.white),
-        title: Text(
-          widget.item.title,
-          style: const TextStyle(color: Colors.white, fontSize: 15),
-        ),
-        actions: [
-          IconButton(
-            onPressed: widget.onExport,
-            icon: const Icon(Icons.share_outlined),
-          ),
-          if (!_confirmDelete)
-            IconButton(
-              onPressed: () => setState(() => _confirmDelete = true),
-              icon: const Icon(Icons.delete_outline, color: Color(0xFFF87171)),
-            )
-          else
-            TextButton(
-              onPressed: widget.onDelete,
-              child: const Text(
-                'Delete',
-                style: TextStyle(color: Color(0xFFF87171)),
+      appBar: (!isVideo || _showControls)
+          ? AppBar(
+              backgroundColor: Colors.black.withValues(alpha: 0.72),
+              iconTheme: const IconThemeData(color: Colors.white),
+              title: Text(
+                widget.item.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 15),
               ),
-            ),
-        ],
-      ),
-      body: Center(
-        child: widget.item.type == VaultItemType.picture
-            ? InteractiveViewer(
-                child: Image.file(widget.file, fit: BoxFit.contain),
-              )
-            : (vc != null && vc.value.isInitialized)
-                ? GestureDetector(
-                    onTap: () {
-                      setState(() {
-                        vc.value.isPlaying ? vc.pause() : vc.play();
-                      });
-                    },
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        AspectRatio(
-                          aspectRatio: vc.value.aspectRatio,
-                          child: VideoPlayer(vc),
-                        ),
-                        if (!vc.value.isPlaying)
-                          Container(
-                            width: 60,
-                            height: 60,
-                            decoration: const BoxDecoration(
-                              color: Colors.black54,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.play_arrow,
-                              color: Colors.white,
-                              size: 36,
-                            ),
-                          ),
-                      ],
+              actions: [
+                IconButton(
+                  onPressed: widget.onExport,
+                  tooltip: 'Share',
+                  icon: const Icon(Icons.share_outlined),
+                ),
+                if (!_confirmDelete)
+                  IconButton(
+                    onPressed: () => setState(() => _confirmDelete = true),
+                    tooltip: 'Delete',
+                    icon: const Icon(
+                      Icons.delete_outline,
+                      color: Color(0xFFF87171),
                     ),
                   )
-                : const CircularProgressIndicator(color: Color(0xFF3B82F6)),
+                else
+                  TextButton(
+                    onPressed: widget.onDelete,
+                    child: const Text(
+                      'Delete',
+                      style: TextStyle(color: Color(0xFFF87171)),
+                    ),
+                  ),
+              ],
+            )
+          : null,
+      extendBodyBehindAppBar: isVideo,
+      body: SafeArea(
+        top: !isVideo,
+        child: !isVideo
+            ? Center(
+                child: InteractiveViewer(
+                  child: Image.file(widget.file, fit: BoxFit.contain),
+                ),
+              )
+            : _loadError != null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.error_outline,
+                            color: Color(0xFFFBBF24),
+                            size: 42,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            _loadError!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Color(0xFFE2E8F0),
+                              fontSize: 14,
+                              height: 1.4,
+                            ),
+                          ),
+                          const SizedBox(height: 18),
+                          ElevatedButton.icon(
+                            onPressed: widget.onExport,
+                            icon: const Icon(Icons.share_outlined, size: 18),
+                            label: const Text('Open / Share video'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF2563EB),
+                              foregroundColor: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : (vc != null && vc.value.isInitialized)
+                    ? _buildVideoBody(vc)
+                    : const Center(
+                        child: CircularProgressIndicator(
+                          color: Color(0xFF3B82F6),
+                        ),
+                      ),
+      ),
+    );
+  }
+
+  Widget _buildVideoBody(VideoPlayerController vc) {
+    final duration = vc.value.duration;
+    final position = _isDragging
+        ? Duration(milliseconds: _dragValueMs.round())
+        : vc.value.position;
+    final maxMs = duration.inMilliseconds > 0
+        ? duration.inMilliseconds.toDouble()
+        : 1.0;
+    final currentMs = position.inMilliseconds.toDouble().clamp(0.0, maxMs);
+
+    final size = vc.value.size;
+    final videoWidth = size.width > 0 ? size.width : 16.0;
+    final videoHeight = size.height > 0 ? size.height : 9.0;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Proper aspect-ratio video surface (never stretches or crops)
+        Positioned.fill(
+          child: Center(
+            child: FittedBox(
+              fit: BoxFit.contain,
+              child: SizedBox(
+                width: videoWidth,
+                height: videoHeight,
+                child: VideoPlayer(vc),
+              ),
+            ),
+          ),
+        ),
+
+        // Touch zones: tap toggles controls, double-tap left/right skips 10s
+        Positioned.fill(
+          child: Row(
+            children: [
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: _toggleControls,
+                  onDoubleTap: () => _seekBy(const Duration(seconds: -10)),
+                ),
+              ),
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: _toggleControls,
+                  onDoubleTap: () => _seekBy(const Duration(seconds: 10)),
+                ),
+              ),
+            ],
+          ),
+        ),
+
+        // Brief −10s / +10s feedback badge
+        if (_seekBadge != null)
+          Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _seekBadge!,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+
+        // Center playback controls (Rewind 10s / Play-Pause / Forward 10s)
+        if (_showControls && _seekBadge == null)
+          Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _circleControl(
+                  icon: Icons.replay_10,
+                  size: 48,
+                  iconSize: 28,
+                  onTap: () => _seekBy(const Duration(seconds: -10)),
+                ),
+                const SizedBox(width: 24),
+                _circleControl(
+                  icon: vc.value.isPlaying ? Icons.pause : Icons.play_arrow,
+                  size: 64,
+                  iconSize: 38,
+                  onTap: _togglePlayPause,
+                ),
+                const SizedBox(width: 24),
+                _circleControl(
+                  icon: Icons.forward_10,
+                  size: 48,
+                  iconSize: 28,
+                  onTap: () => _seekBy(const Duration(seconds: 10)),
+                ),
+              ],
+            ),
+          ),
+
+        // Bottom seek bar + time + mute + rotate fullscreen
+        if (_showControls)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(12, 24, 12, 14),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.bottomCenter,
+                  end: Alignment.topCenter,
+                  colors: [
+                    Colors.black.withValues(alpha: 0.85),
+                    Colors.transparent,
+                  ],
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 4,
+                      activeTrackColor: const Color(0xFF3B82F6),
+                      inactiveTrackColor: Colors.white24,
+                      thumbColor: Colors.white,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 7,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 16,
+                      ),
+                    ),
+                    child: Slider(
+                      value: currentMs,
+                      min: 0,
+                      max: maxMs,
+                      onChangeStart: (v) {
+                        _hideTimer?.cancel();
+                        setState(() {
+                          _isDragging = true;
+                          _dragValueMs = v;
+                        });
+                      },
+                      onChanged: (v) {
+                        setState(() => _dragValueMs = v);
+                      },
+                      onChangeEnd: (v) async {
+                        await vc.seekTo(Duration(milliseconds: v.round()));
+                        if (!mounted) return;
+                        setState(() => _isDragging = false);
+                        _scheduleHideControls();
+                      },
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
+                      children: [
+                        Text(
+                          _formatDuration(position),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const Text(
+                          ' / ',
+                          style: TextStyle(color: Colors.white54, fontSize: 12),
+                        ),
+                        Text(
+                          _formatDuration(duration),
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12.5,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          onPressed: _toggleMute,
+                          tooltip: _isMuted ? 'Unmute' : 'Mute',
+                          icon: Icon(
+                            _isMuted
+                                ? Icons.volume_off_outlined
+                                : Icons.volume_up_outlined,
+                            color: Colors.white,
+                            size: 22,
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: _toggleOrientation,
+                          tooltip: _isLandscape ? 'Exit fullscreen' : 'Rotate',
+                          icon: Icon(
+                            _isLandscape
+                                ? Icons.fullscreen_exit
+                                : Icons.fullscreen,
+                            color: Colors.white,
+                            size: 24,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _circleControl({
+    required IconData icon,
+    required double size,
+    required double iconSize,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.58),
+      shape: const CircleBorder(),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: SizedBox(
+          width: size,
+          height: size,
+          child: Icon(icon, color: Colors.white, size: iconSize),
+        ),
       ),
     );
   }
