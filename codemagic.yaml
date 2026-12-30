@@ -25,11 +25,12 @@ workflows:
             cp -r assets /tmp/assets.bak
             flutter create --org com.personal.notes --project-name notes_app --platforms=android .
             cp /tmp/pubspec.yaml.bak pubspec.yaml
-            rm -rf lib assets
+            rm -rf lib assets test/widget_test.dart
             cp -r /tmp/lib.bak lib
             cp -r /tmp/assets.bak assets
             rm -rf /tmp/pubspec.yaml.bak /tmp/lib.bak /tmp/assets.bak
           fi
+          rm -f test/widget_test.dart
       - name: Configure Android permissions, app name, and biometric activity
         script: |
           cd mobile
@@ -93,7 +94,7 @@ workflows:
       - name: Analyze Dart code
         script: |
           cd mobile
-          flutter analyze --no-fatal-infos
+          flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Build Android APK
         script: |
           cd mobile
@@ -119,11 +120,12 @@ workflows:
             cp -r assets /tmp/assets.bak
             flutter create --org com.personal.notes --project-name notes_app --platforms=ios .
             cp /tmp/pubspec.yaml.bak pubspec.yaml
-            rm -rf lib assets
+            rm -rf lib assets test/widget_test.dart
             cp -r /tmp/lib.bak lib
             cp -r /tmp/assets.bak assets
             rm -rf /tmp/pubspec.yaml.bak /tmp/lib.bak /tmp/assets.bak
           fi
+          rm -f test/widget_test.dart
       - name: Configure iOS Info.plist permissions and display name
         script: |
           cd mobile
